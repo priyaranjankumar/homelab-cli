@@ -116,7 +116,8 @@ SERVICE_NAMES="100:Plex 101:Homer 102:gateway,aria2 103:NextExplorer"
 SERVICE_PORTS="100:32400 101:8010 102:8080 103:3000"
 
 # Default UID offset for unprivileged LXC containers (Proxmox default is 100000)
-ACL_UID_OFFSET="100000"
+ACL_UNITS=""
+ACL_USERS=""
 ```
 
 ### 🔍 How to Find These Settings on Your Proxmox Node
@@ -224,59 +225,30 @@ homelab mount list
 ---
 
 ### `homelab acl`
-Inspects and modifies filesystem permissions on PVE host data paths bound to LXC containers.
 
-It also automatically detects **split-namespace issues** caused by non-recursive LXC bind mounts:
-1. **Sub-mounts:** Discovers active host mount points under parent bind mounts (e.g. `/srv/data/media/Movies` under `/srv/data`) that are not visible inside the container.
-2. **Symlinks:** Discovers symlinks pointing outside the parent path and whose targets are not available inside the container.
+The container needs a bind mount, for example `pct set <CTID> -mp0 /mnt/storage/downloads,mp=/downloads`. Check for an unused mount number before adding one.
 
-When these are detected, the tool writes `lxc.mount.entry` lines directly to the Proxmox container config (`/etc/pve/lxc/<vmid>.conf`) and prompts for a container restart so LXC can set up the mounts natively.
-
-> [!NOTE]
-> **Why not inject mounts at runtime?** Linux kernel security prevents bind-mounting host filesystems into an unprivileged container's user namespace from within that namespace. The only reliable approach is configuring them in the LXC config so Proxmox sets them up before namespace isolation begins.
-
-#### Inspect ACLs:
-Inspects whether the unprivileged container mapping UID has access to host paths, and checks if sub-mounts or symlinks need to be added to the container config.
-```bash
-homelab acl inspect 103
-```
-
-Output:
-```text
-ACL Inspection — Container 103
-==============================
-
-Container Info
-──────────────
-  VMID:                103
-  Hostname:            nextexplorer
-  Persistence Hook:    Not configured
-──────────────────────────────────────────────────
-  Bind Mount:          /srv/data → /data
-  Filesystem Owner:    root:root
-  Service User:        explorer (UID 1000)
-  Mapped Host UID:     101000
-  Current Access:      rwx
-  Recommendation:      OK
-──────────────────────────────────────────────────
-  Bind Mount:          /srv/data/media/Movies → /data/media/Movies (Sub-mount)
-  Filesystem Owner:    root:root
-  Service User:        explorer (UID 1000)
-  Mapped Host UID:     101000
-  Current Access:      rwx
-  Recommendation:      Add mount entry
-──────────────────────────────────────────────────
-```
-
-> [!IMPORTANT]
-> **Prerequisite**: The container must have at least one bind mount configured in Proxmox (e.g., `pct set <CTID> -mp0 /mnt/storage/downloads,mp=/downloads`) before you can inspect or grant ACLs. If a container only has its root filesystem (`/`), the ACL tool will have no paths to manage.
-
-#### Grant ACLs & Add Mount Entries:
-Grants read, write, and execute permissions recursively (including **Default ACLs** so newly created files inherit access permissions). For sub-mounts and symlink targets not visible inside the container, it adds `lxc.mount.entry` lines to `/etc/pve/lxc/<vmid>.conf` with `bind,optional,create=dir` options and prompts for a container restart.
+Start the container first. The CLI reads the filesystem UID of the running systemd service and uses the live UID map, including custom ranges. With no configuration it looks for a service named after the container. For other unit names add an entry to `config/homelab.conf`. Use `ACL_USERS` for workers that run under a different account from their supervisor, or for services without systemd. Explicit users take priority.
 
 ```bash
-sudo homelab acl grant 103
+ACL_UNITS="200:filebrowser 201:worker,queue"
+ACL_USERS="202:sync,1001"
 ```
+
+An unresolved service stops inspection and grants. Check the mapped host UID before confirming. Containers with overlapping UID maps can share the same host identity.
+
+```bash
+homelab acl inspect 200
+homelab acl grant 200 --directories-only --dry-run
+homelab acl grant 200 --directories-only
+homelab acl inspect 200 --json
+```
+
+Inspection reads configured bind roots and the host mount table. It reports the owner's or named user's masked access and the named default ACL at each mount root. It does not audit every child, supplementary group, or capability. A matching mount root can contain children with different ACLs.
+
+A restart recommendation means the container mount is missing or differs from the host. Check that the correct disk is mounted on the host first. Read-only or stale mounts are skipped. For a missing submount entry the CLI can add a bind to the container configuration after confirmation. Use `homelab acl inspect 200 --scan-links` only for a full recursive symlink report. That can take minutes. Review external targets separately.
+
+Grant asks before changing each proposed mount. The directory option changes directory access and inheritance, preserving existing regular files. Without that option the grant also changes regular file ACLs. Both skip symlinks, nested mounts and lost+found. Recursive work on large trees can take time. Default ACLs apply at creation subject to the creator's requested mode. Moved files keep their existing ACLs.
 
 ---
 

@@ -15,11 +15,15 @@ export HOMELAB_JSON="false"
 export HOMELAB_DRY_RUN="false"
 export HOMELAB_NO_COLOR="false"
 export HOMELAB_YES="false"
+HOMELAB_SCAN_LINKS=false
+HOMELAB_DIRS_ONLY=false
 
 # ─── Parse global flags (before subcommand) ──────────────────────────
 ARGS=()
 while (( $# > 0 )); do
     case "$1" in
+        --scan-links) HOMELAB_SCAN_LINKS=true; shift ;;
+        --directories-only) HOMELAB_DIRS_ONLY=true; shift ;;
         --json)      HOMELAB_JSON="true";    shift ;;
         --dry-run)   HOMELAB_DRY_RUN="true"; shift ;;
         --no-color)  HOMELAB_NO_COLOR="true"; shift ;;

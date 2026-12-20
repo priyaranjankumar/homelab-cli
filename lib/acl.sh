@@ -15,6 +15,8 @@ ${C_BOLD}SUBCOMMANDS${C_RESET}
     ${C_CYAN}grant${C_RESET}   <vmid>   Grant recommended ACLs to bind mounts
 
 ${C_BOLD}OPTIONS${C_RESET}
+    --scan-links  Include recursive symlink discovery (inspect only)
+    --directories-only  Grant on directories and inherited ACLs only
     --json        Output in JSON format
     --dry-run     Preview changes without applying them (grant only)
     -h, --help    Show this help message
@@ -66,6 +68,7 @@ _acl_expand_mounts() {
     # Second pass: output parents, and find sub-mounts / symlinks
     while IFS='|' read -r host_path container_path; do
         [[ -z "$host_path" ]] && continue
+        [[ "$host_path" == /* && "$container_path" == /* && "$container_path" != *"|"* ]] || continue
         echo "${host_path}|${container_path}|parent|"
         
         if [[ -d "$host_path" ]]; then
@@ -73,7 +76,7 @@ _acl_expand_mounts() {
             local submounts
             submounts="$(awk -v p="${host_path}/" 'index($5, p) == 1 {print $5}' /proc/self/mountinfo 2>/dev/null || true)"
             while IFS= read -r sm; do
-                [[ -z "$sm" ]] && continue
+                [[ -z "$sm" || "$sm" == *"|"* ]] && continue
                 [[ "$sm" == "$host_path" ]] && continue
                 local rel_path="${sm#$host_path/}"
                 local container_sm="${container_path}/${rel_path}"
@@ -86,16 +89,20 @@ _acl_expand_mounts() {
                 fi
             done <<< "$submounts"
             
+            # Never traverse media trees during ordinary inspection.
+            [[ "${HOMELAB_SCAN_LINKS:-false}" == true ]] || continue
+            echo "Scanning links under $host_path ..." >&2
             # 2. Symlinks
-            local symlinks
-            symlinks="$(find "$host_path" -type l 2>/dev/null || true)"
-            while IFS= read -r sl; do
+            while IFS= read -r -d '' sl; do
                 [[ -z "$sl" ]] && continue
+                [[ "$sl" != *"|"* && "$sl" != *$'\n'* ]] || continue
                 local target_text
-                target_text="$(readlink "$sl")"
+                target_text="$(readlink "$sl")" || continue
+                [[ "$target_text" != *"|"* && "$target_text" != *$'\n'* ]] || continue
                 local resolved_host
-                resolved_host="$(readlink -f "$sl")"
+                resolved_host="$(readlink -f "$sl")" || continue
                 
+                [[ "$resolved_host" != *"|"* && "$resolved_host" != *$'\n'* ]] || continue
                 [[ -z "$resolved_host" ]] && continue
                 [[ ! -e "$resolved_host" ]] && continue
                 
@@ -121,7 +128,7 @@ _acl_expand_mounts() {
                         seen["$container_target"]=1
                     fi
                 fi
-            done <<< "$symlinks"
+            done < <(find -P "$host_path" -type l -print0)
         fi
     done <<< "$mounts"
 }
@@ -137,12 +144,7 @@ _acl_mount_in_config() {
 
     [[ ! -f "$config_file" ]] && return 1
 
-    # Check for lxc.mount.entry with this source and destination
-    if grep -q "^lxc\.mount\.entry:.*${host_path}[[:space:]]\+${dest}[[:space:]]" "$config_file" 2>/dev/null; then
-        return 0
-    fi
-
-    return 1
+    awk -v src="$host_path" -v dst="$dest" '$1=="lxc.mount.entry:" && $2==src && $3==dst {found=1} END {exit !found}' "$config_file"
 }
 
 # _acl_add_mount_entry <vmid> <host_path> <container_path>
@@ -156,6 +158,8 @@ _acl_add_mount_entry() {
 
     local entry="lxc.mount.entry: ${host_path} ${dest} none bind,optional,create=dir 0 0"
 
+    [[ "$host_path" == /* && "$container_path" == /* && -d "$host_path" ]] || return 1
+    [[ "$host_path$container_path" != *[[:space:]]* && "$container_path/" != *"/../"* ]] || return 1
     # Already present?
     if _acl_mount_in_config "$vmid" "$host_path" "$container_path"; then
         return 0
@@ -194,113 +198,49 @@ _acl_is_unprivileged() {
     echo "$config" | grep -qP '^\s*unprivileged:\s*1'
 }
 
-# _acl_get_uid_offset <config>
-#   Returns the UID mapping offset. Defaults to 100000 for unprivileged.
-_acl_get_uid_offset() {
-    local config="$1"
-    local offset=""
-    # Try to read lxc.idmap from config (format: lxc.idmap: u 0 100000 65536)
-    offset="$(echo "$config" | grep -oP 'lxc\.idmap:\s*u\s+0\s+\K[0-9]+' | head -1 || true)"
-    echo "${offset:-100000}"
+# Prefer the running service's filesystem UID. Never infer access from a
+# display name, the first login account or the container's init process.
+_acl_detect_service_users() {
+    local vmid="$1" config="$2" units overrides info
+    overrides="$(map_lookup "${ACL_USERS:-}" "$vmid" || true)"
+    units="$(map_lookup "${ACL_UNITS:-}" "$vmid" || true)"
+    units="${units:-$(_acl_get_hostname "$config")}"
+    if [[ -z "$overrides" && ! "$units" =~ ^[a-zA-Z0-9_.@,-]+$ ]]; then
+        log_error "Invalid unit name for CT $vmid"
+        return 1
+    fi
+    if ! info="$(pct exec "$vmid" -- sh -ec '
+        IFS=,
+        set -f
+        for name in ${1:-$2}; do
+            if [ -n "$1" ]; then
+                case "$name" in
+                    *[!0-9]*) uid=$(id -u -- "$name") ;;
+                    *) uid=$name ;;
+                esac
+            else
+                pid=$(systemctl show --property=MainPID --value -- "${name%.service}.service")
+                [ "$pid" -gt 0 ] || exit 1
+                uid=$(awk "/^Uid:/ {print \$5}" "/proc/$pid/status")
+            fi
+            case "$uid" in ""|*[!0-9]*) exit 1;; esac
+            user=$(getent passwd "$uid" | cut -d: -f1)
+            printf "%s:%s\n" "${user:-uid$uid}" "$uid"
+        done
+    ' sh "$overrides" "$units")" || [[ -z "$info" ]]; then
+        log_error "Cannot identify the running service for CT $vmid. Set ACL_UNITS or ACL_USERS in config/homelab.conf. No UID assumed."
+        return 1
+    fi
+    local line
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[a-zA-Z0-9_.@-]+:(0|[1-9][0-9]*)$ ]] || { log_error "Invalid service identity"; return 1; }
+    done <<< "$info"
+    sort -u <<< "$info"
 }
 
-# _acl_detect_service_users <vmid> <config>
-#   Detect the primary service users inside the container by checking:
-#   1. Users matching the service names configured in homelab.conf (supports comma-separated list)
-#   2. A user matching the container hostname
-#   3. Standard UID 1000 user
-#   Returns a space-separated list of "username:uid" pairs.
-_acl_detect_service_users() {
-    local vmid="$1"
-    local config="$2"
-
-    local hostname
-    hostname="$(_acl_get_hostname "$config")"
-
-    # Get service names list (comma-separated, convert to list)
-    local svc_names_str=""
-    if [[ -n "${SERVICE_NAMES:-}" ]]; then
-        svc_names_str="$(map_lookup "${SERVICE_NAMES}" "$vmid" 2>/dev/null | tr 'A-Z' 'a-z' || true)"
-        svc_names_str="${svc_names_str//_/-}"
-    fi
-
-    # Split by comma
-    local -a search_users=()
-    if [[ -n "$svc_names_str" ]]; then
-        IFS=',' read -r -a parsed_names <<< "$svc_names_str"
-        for name in "${parsed_names[@]}"; do
-            search_users+=("$name")
-        done
-    fi
-
-    # Add hostname (lowercased) if not already in search_users
-    if [[ -n "$hostname" ]]; then
-        local hn_lower
-        hn_lower="$(echo "$hostname" | tr 'A-Z' 'a-z')"
-        local found_hn=false
-        for u in "${search_users[@]}"; do
-            if [[ "$u" == "$hn_lower" ]]; then
-                found_hn=true
-                break
-            fi
-        done
-        if [[ "$found_hn" == "false" ]]; then
-            search_users+=("$hn_lower")
-        fi
-    fi
-
-    # Read passwd contents (via pct exec if running, otherwise host rootfs)
-    local passwd_content=""
-    local read_success=false
-
-    if pct status "$vmid" 2>/dev/null | grep -q "running"; then
-        if passwd_content="$(pct exec "$vmid" -- cat /etc/passwd 2>/dev/null)"; then
-            read_success=true
-        fi
-    fi
-
-    if [[ "$read_success" == "false" ]]; then
-        local rootfs_paths=(
-            "/var/lib/lxc/${vmid}/rootfs/etc/passwd"
-            "/var/lib/lxc/${vmid}/etc/passwd"
-        )
-        for passwd_file in "${rootfs_paths[@]}"; do
-            if [[ -r "$passwd_file" ]]; then
-                passwd_content="$(cat "$passwd_file" 2>/dev/null || true)"
-                if [[ -n "$passwd_content" ]]; then
-                    read_success=true
-                    break
-                fi
-            fi
-        done
-    fi
-
-    local -a matched_users=()
-    if [[ "$read_success" == "true" ]]; then
-        for u in "${search_users[@]}"; do
-            local line
-            line="$(echo "$passwd_content" | awk -F: -v username="$u" '$1 == username { print $1":"$3; exit }' 2>/dev/null || true)"
-            if [[ -n "$line" ]]; then
-                matched_users+=("$line")
-            fi
-        done
-
-        # If no users matched, fall back to UID 1000
-        if [[ ${#matched_users[@]} -eq 0 ]]; then
-            local line
-            line="$(echo "$passwd_content" | awk -F: '$3 == 1000 { print $1":"$3; exit }' 2>/dev/null || true)"
-            if [[ -n "$line" ]]; then
-                matched_users+=("$line")
-            fi
-        fi
-    fi
-
-    # Final fallback if absolutely nothing works
-    if [[ ${#matched_users[@]} -eq 0 ]]; then
-        matched_users+=("unknown:1000")
-    fi
-
-    echo "${matched_users[*]}"
+_acl_map_uid() {
+    awk -v uid="$1" '$1 <= uid && uid < $1 + $3 { printf "%.0f\n", $2 + uid - $1; found=1; exit }
+        END { if (!found) exit 1 }' "$2"
 }
 
 # _acl_parse_bind_mounts <config>
@@ -317,39 +257,30 @@ _acl_parse_bind_mounts() {
         # Container path follows mp=
         local container_path
         container_path="$(echo "$value" | grep -oP 'mp=\K[^,]+' || true)"
-        if [[ -n "$host_path" && -n "$container_path" ]]; then
+        if [[ "$host_path" == /* && "$container_path" == /* && "$host_path$container_path" != *"|"* ]]; then
             echo "${host_path}|${container_path}"
         fi
     done || true
 }
 
-# _acl_check_access <host_path> <mapped_uid>
-#   Check current ACL access for a mapped UID on a path.
-#   Returns the permission string (e.g., "rwx") or "None".
+# Report the owner or named ACL entry after the mask, not just raw bits.
 _acl_check_access() {
-    local host_path="$1"
-    local mapped_uid="$2"
-
-    if [[ ! -e "$host_path" ]]; then
-        echo "path_missing"
-        return
-    fi
-
-    local acl_output
-    acl_output="$(getfacl -p "$host_path" 2>/dev/null || true)"
-    if [[ -z "$acl_output" ]]; then
-        echo "None"
-        return
-    fi
-
-    # Look for user:<mapped_uid>:<perms> in ACL output
-    local perms
-    perms="$(echo "$acl_output" | grep -P "^user:${mapped_uid}:" | head -1 | awk -F: '{print $3}' || true)"
-    if [[ -n "$perms" ]]; then
-        echo "$perms"
-    else
-        echo "None"
-    fi
+    local path="$1" uid="$2" mode="${3:-access}"
+    if [[ ! -e "$path" ]]; then echo path_missing; return; fi
+    getfacl -cpnE -- "$path" | awk -F: -v uid="$uid" -v owner="$(stat -c %u -- "$path")" -v mode="$mode" '
+        /^default:/ { if (mode != "default") next; sub(/^default:/, "") ; isdef=1 }
+        mode=="default" && !isdef { next }
+        $1=="user" && $2=="" { own=$3 }
+        $1=="user" && $2!="" && $2==uid { perms=$3 }
+        $1=="mask" { mask=$3 }
+        END {
+            if (mode!="default" && uid==owner) print own
+            else if (!perms) print "None"
+            else {
+                for (i=1; i<=3; i++) printf "%s", (mask && substr(mask,i,1)=="-" ? "-" : substr(perms,i,1))
+                print ""
+            }
+        }'
 }
 
 # _acl_get_owner <host_path>
@@ -372,10 +303,10 @@ declare -a _ACL_RESULTS=()
 _acl_inspect_data() {
     local vmid="$1"
 
+    [[ "$vmid" =~ ^[1-9][0-9]+$ ]] || { log_error "Invalid VMID"; return 2; }
     require_cmd pct "Proxmox container toolkit"
     require_cmd getfacl "ACL inspection tool"
-    require_cmd findmnt "Findmnt tool"
-    require_cmd mountpoint "Mountpoint tool"
+    require_cmd lxc-info "LXC runtime information"
 
     local config
     config="$(_acl_get_config "$vmid")"
@@ -383,6 +314,7 @@ _acl_inspect_data() {
     local hostname
     hostname="$(_acl_get_hostname "$config")"
 
+    _ACL_RESULTS=()
     # Check bind mounts
     local mounts_raw
     mounts_raw="$(_acl_parse_bind_mounts "$config")"
@@ -405,31 +337,24 @@ _acl_inspect_data() {
     local mounts
     mounts="$(_acl_expand_mounts "$mounts_raw")"
 
-    # Determine UID mapping
-    local is_unprivileged=false
-    local uid_offset=0
-    if _acl_is_unprivileged "$config"; then
-        is_unprivileged=true
-        uid_offset="$(_acl_get_uid_offset "$config")"
+    local is_unprivileged=false uid_offset=0 container_pid uid_map
+    if _acl_is_unprivileged "$config"; then is_unprivileged=true; fi
+    container_pid="$(lxc-info -n "$vmid" -p -H 2>/dev/null || true)"
+    if [[ ! "$container_pid" =~ ^[1-9][0-9]*$ || ! -r "/proc/$container_pid/uid_map" ]]; then
+        log_error "Start CT $vmid to verify its service and UID map before managing ACLs."
+        return 1
     fi
-
-    # Detect service users
+    uid_map="/proc/$container_pid/uid_map"
+    uid_offset="$(_acl_map_uid 0 "$uid_map")"
+    [[ "$HOMELAB_JSON" == true ]] || log_info "Checking live service UIDs and bind mounts..."
     local service_users_list
-    service_users_list="$(_acl_detect_service_users "$vmid" "$config")"
-
-    local is_running=false
-    if pct status "$vmid" 2>/dev/null | grep -q "running"; then
-        is_running=true
-    fi
-
+    service_users_list="$(_acl_detect_service_users "$vmid" "$config")" || return 1
 
     if [[ "${HOMELAB_JSON}" != "true" ]]; then
         print_section "Container Info"
         printf "  ${C_BOLD}%-20s${C_RESET} %s\n" "VMID:" "$vmid"
         printf "  ${C_BOLD}%-20s${C_RESET} %s\n" "Hostname:" "$hostname"
     fi
-
-    _ACL_RESULTS=()
 
     # JSON array accumulator
     local json_items=""
@@ -442,66 +367,37 @@ _acl_inspect_data() {
         for service_info in ${service_users_list}; do
             local service_user="${service_info%%:*}"
             local service_uid="${service_info##*:}"
-            local mapped_uid=$(( service_uid + uid_offset ))
-            local access
+            local mapped_uid access inherited
+            if ! mapped_uid="$(_acl_map_uid "$service_uid" "$uid_map")"; then
+                log_error "Service UID $service_uid is not mapped in CT $vmid"
+                return 1
+            fi
             access="$(_acl_check_access "$host_path" "$mapped_uid")"
-
-            # Check if mount is active and/or configured (only for submount and symlink)
-            local mount_active=true
-            local mount_configured=true
-            if [[ "$type" == "submount" || "$type" == "symlink" ]]; then
-                # Check if configured in Proxmox LXC config
-                if ! _acl_mount_in_config "$vmid" "$host_path" "$container_path"; then
-                    mount_configured=false
-                fi
-
-                # Check if active inside the running container
-                if [[ "$is_running" == "true" ]]; then
-                    local container_pid
-                    container_pid="$(lxc-info -n "$vmid" -p -H 2>/dev/null || true)"
-                    if [[ -n "$container_pid" && "$container_pid" != "0" && -f "/proc/${container_pid}/mountinfo" ]]; then
-                        if ! awk -v mp="${container_path}" '$5 == mp {exit 0} END {exit 1}' "/proc/${container_pid}/mountinfo" 2>/dev/null; then
-                            mount_active=false
-                        fi
-                    else
-                        mount_active=false
-                    fi
-                else
-                    # Container is stopped — can't verify, trust config
-                    mount_active="$mount_configured"
-                fi
-            fi
-
-            # Determine recommendation
-            local recommendation="OK"
-            local needs_access=false
-            if [[ "$access" == "path_missing" ]]; then
+            inherited="$(_acl_check_access "$host_path" "$mapped_uid" default)"
+            local recommendation="OK" active="" host_id="" guest_id=""
+            active="$(awk -v mp="$container_path" '$5 == mp {opts=$6 "," $NF} END {print opts}' "/proc/$container_pid/mountinfo")"
+            if [[ "$access" == path_missing ]]; then
                 recommendation="Path does not exist on host"
-                access="N/A"
-            elif [[ "$access" == "None" ]] || { ! echo "$access" | grep -qP '^r..[xX]?$' 2>/dev/null || [[ "$access" != *r* ]] || [[ "$access" != *w* ]]; }; then
-                needs_access=true
-            fi
-
-            if [[ "$recommendation" != "Path does not exist on host" ]]; then
-                if [[ "$mount_active" == "true" ]]; then
-                    if [[ "$needs_access" == "true" ]]; then
-                        recommendation="Grant RWX"
-                    else
-                        recommendation="OK"
-                    fi
-                elif [[ "$mount_configured" == "true" ]]; then
-                    if [[ "$needs_access" == "true" ]]; then
-                        recommendation="Restart container & Grant RWX"
-                    else
-                        recommendation="Restart container"
-                    fi
-                else
-                    if [[ "$needs_access" == "true" ]]; then
-                        recommendation="Add mount entry & Grant RWX"
-                    else
-                        recommendation="Add mount entry"
-                    fi
+            elif [[ "$type" == symlink ]]; then
+                recommendation="Review symlink manually"
+            elif [[ -z "$active" && "$type" == submount ]] && ! _acl_mount_in_config "$vmid" "$host_path" "$container_path"; then
+                recommendation="Add mount entry"
+            elif [[ ",$active," == *,shutdown,* ]]; then
+                recommendation="Restart container"
+            elif [[ ",$active," == *,ro,* ]]; then
+                recommendation="Read-only mount"
+            else
+                host_id="$(stat -Lc '%d:%i' -- "$host_path")"
+                guest_id="$(stat -Lc '%d:%i' -- "/proc/$container_pid/root$container_path" 2>/dev/null || true)"
+                if [[ -z "$active" || "$host_id" != "$guest_id" ]]; then
+                    recommendation="Restart container"
                 fi
+            fi
+            if [[ "$access" != rwx || "$inherited" != rwx ]]; then
+                case "$recommendation" in
+                    OK) recommendation="Grant RWX" ;;
+                    "Add mount entry") recommendation="Add mount entry & Grant RWX" ;;
+                esac
             fi
 
             # Store result for grant reuse
@@ -522,6 +418,7 @@ _acl_inspect_data() {
                 json_add_bool "unprivileged" "$is_unprivileged"
                 json_add_number "uid_offset" "$uid_offset"
                 json_add_string "current_access" "$access"
+                json_add_string "default_access" "$inherited"
                 json_add_string "recommendation" "$recommendation"
                 json_add_string "type" "$type"
                 json_add_string "extra_info" "$extra_info"
@@ -548,6 +445,7 @@ _acl_inspect_data() {
                 printf "  ${C_BOLD}%-20s${C_RESET} %s (UID %s)\n" "Service User:" "$service_user" "$service_uid"
                 printf "  ${C_BOLD}%-20s${C_RESET} %s\n" "Mapped Host UID:" "$mapped_uid"
                 printf "  ${C_BOLD}%-20s${C_RESET} %s\n" "Current Access:" "$access"
+                printf "  ${C_BOLD}%-20s${C_RESET} %s\n" "Default Access:" "$inherited"
                 if [[ "$recommendation" == "OK" ]]; then
                     printf "  ${C_BOLD}%-20s${C_RESET} ${C_GREEN}%s${C_RESET}\n" "Recommendation:" "$recommendation"
                 else
@@ -590,6 +488,26 @@ _acl_inspect() {
 
 
 # ─── Subcommand: grant ──────────────────────────────────────────────
+# Walk only the confirmed mount. Prune bind mounts even on the same device.
+_acl_apply_tree() {
+    local path="$1" uid="$2" sub
+    [[ "$path" == /* && "$path" != / && -d "$path" && "$(realpath -e -- "$path")" == "$path" ]] || return 1
+    local -a prune=( -name lost+found )
+    while IFS= read -r sub; do
+        [[ "$sub" == "$path/"* ]] || continue
+        prune+=( -o -path "$sub" )
+    done < <(awk '{print $5}' /proc/self/mountinfo)
+    # The owner class takes precedence over any named entry for the same UID.
+    local -a args=( -xdev '(' "${prune[@]}" ')' -prune -o
+        -type d -uid "$uid" -exec setfacl -P -m "u::rwx,d:u:$uid:rwx" -- '{}' +
+        -o -type d -exec setfacl -P -m "u:$uid:rwx,d:u:$uid:rwx" -- '{}' + )
+    if [[ "${HOMELAB_DIRS_ONLY:-false}" != true ]]; then
+        args+=( -o -type f -uid "$uid" -exec setfacl -P -m "u::rwX" -- '{}' +
+            -o -type f -exec setfacl -P -m "u:$uid:rwX" -- '{}' + )
+    fi
+    find -P "$path" "${args[@]}"
+}
+
 _acl_grant() {
     local vmid="${1:-}"
     if [[ -z "$vmid" ]]; then
@@ -620,13 +538,17 @@ _acl_grant() {
         return 0
     fi
 
-    local changes_needed=false
+    local changes_needed=false failed=false
     local json_grant_items=""
 
     for result in "${_ACL_RESULTS[@]}"; do
         local host_path container_path owner service_user service_uid mapped_uid access recommendation type extra_info
         IFS='|' read -r host_path container_path owner service_user service_uid mapped_uid access recommendation type extra_info <<< "$result"
 
+        if [[ "$recommendation" == "Read-only mount" || "$type" == symlink ]]; then
+            echo "Skipping $host_path ($recommendation)" >&2
+            continue
+        fi
         # Skip if no changes needed
         if [[ "$recommendation" == "OK" ]]; then
             continue
@@ -639,7 +561,7 @@ _acl_grant() {
 
         # Skip if path is missing
         if [[ "$recommendation" == "Path does not exist on host" ]]; then
-            log_warn "Skipping ${host_path}: path does not exist on host."
+            log_warn "Skipping ${host_path}: path does not exist on host." >&2
             continue
         fi
 
@@ -654,10 +576,11 @@ _acl_grant() {
             needs_acl=true
         fi
 
-        local cmd_acl_set="setfacl -R -m u:${mapped_uid}:rwX ${host_path}"
-        local cmd_acl_default="setfacl -R -d -m u:${mapped_uid}:rwX ${host_path}"
+        local cmd_acl_set="Grant access and default ACLs for UID $mapped_uid on $host_path (each mount separately)"
+        local cmd_acl_default="Scope: files and directories"
+        if [[ "${HOMELAB_DIRS_ONLY:-false}" == true ]]; then cmd_acl_default="Scope: directories only"; fi
         local dest="${container_path#/}"
-        local cmd_config="echo 'lxc.mount.entry: ${host_path} ${dest} none bind,optional,create=dir 0 0' >> /etc/pve/lxc/${vmid}.conf"
+        local cmd_config="Add bind mount $host_path at $dest in CT $vmid"
 
         if [[ "${HOMELAB_JSON}" != "true" ]]; then
             echo ""
@@ -675,19 +598,19 @@ _acl_grant() {
             fi
             if [[ "$needs_acl" == "true" ]]; then
                 log_info "Mapped UID ${mapped_uid} (${service_user}) needs access to ${host_path}"
-                echo "  ${C_DIM}Command:${C_RESET} ${cmd_acl_set}"
-                echo "  ${C_DIM}Command:${C_RESET} ${cmd_acl_default}"
+                echo "  ${C_DIM}Plan:${C_RESET} ${cmd_acl_set}"
+                echo "  ${C_DIM}Plan:${C_RESET} ${cmd_acl_default}"
             fi
         fi
 
         # Dry-run check
         if [[ "${HOMELAB_DRY_RUN}" == "true" ]]; then
             if [[ "$needs_mount_entry" == "true" ]]; then
-                dry_run_guard "$cmd_config"
+                dry_run_guard "$cmd_config" >&2
             fi
             if [[ "$needs_acl" == "true" ]]; then
-                dry_run_guard "${cmd_acl_set}"
-                dry_run_guard "${cmd_acl_default}"
+                dry_run_guard "${cmd_acl_set}" >&2
+                dry_run_guard "${cmd_acl_default}" >&2
             fi
 
             if [[ "${HOMELAB_JSON}" == "true" ]]; then
@@ -714,8 +637,8 @@ _acl_grant() {
             confirm_msg="Add mount config entry for ${host_path}?"
         fi
 
-        if ! confirm "$confirm_msg"; then
-            log_warn "Skipped ${host_path}."
+        if ! confirm "$confirm_msg" >&2; then
+            log_warn "Skipped ${host_path}." >&2
             if [[ "${HOMELAB_JSON}" == "true" ]]; then
                 local item
                 item="$(json_object \
@@ -732,32 +655,32 @@ _acl_grant() {
         # Apply changes
         local mount_success=true
         if [[ "$needs_mount_entry" == "true" ]]; then
-            log_info "Adding mount entry to Proxmox config..."
+            log_info "Adding mount entry to Proxmox config..." >&2
             if _acl_add_mount_entry "$vmid" "$host_path" "$container_path"; then
-                log_ok "Mount entry added to /etc/pve/lxc/${vmid}.conf"
+                log_ok "Mount entry added to /etc/pve/lxc/${vmid}.conf" >&2
                 config_changed=true
             else
                 log_error "Failed to write mount entry to config."
-                mount_success=false
+                failed=true; mount_success=false
             fi
         fi
 
         local acl_success=true
         if [[ "$needs_acl" == "true" && "$mount_success" == "true" ]]; then
-            log_info "Applying ACLs on ${host_path}..."
-            if eval "$cmd_acl_set" && eval "$cmd_acl_default"; then
+            log_info "Applying ACLs on ${host_path} (large trees can take several minutes)..." >&2
+            if _acl_apply_tree "$host_path" "$mapped_uid"; then
                 # Verify
                 local new_access
                 new_access="$(_acl_check_access "$host_path" "$mapped_uid")"
-                if [[ "$new_access" != "None" && "$new_access" != "path_missing" ]]; then
-                    log_ok "ACL applied successfully. New access: ${new_access}"
+                if [[ "$new_access" == rwx && "$(_acl_check_access "$host_path" "$mapped_uid" default)" == rwx ]]; then
+                    log_ok "ACL applied successfully. New access: ${new_access}" >&2
                 else
                     log_error "ACL verification failed for ${host_path}."
-                    acl_success=false
+                    failed=true; acl_success=false
                 fi
             else
                 log_error "Failed to apply ACLs on ${host_path}."
-                acl_success=false
+                failed=true; acl_success=false
             fi
         fi
 
@@ -806,11 +729,8 @@ _acl_grant() {
         fi
     fi
 
-    if [[ "$changes_needed" == "false" ]]; then
-        if [[ "${HOMELAB_JSON}" != "true" ]]; then
-            echo ""
-            log_ok "All bind mounts already have correct ACLs."
-        fi
+    if [[ "$changes_needed" == "false" && "$HOMELAB_JSON" != true ]]; then
+        log_info "No ACL changes proposed. Check any mount warnings above."
     fi
 
     if [[ "${HOMELAB_JSON}" == "true" ]]; then
@@ -820,6 +740,7 @@ _acl_grant() {
         json_add_raw "results" "[${json_grant_items}]"
         json_end
     fi
+    [[ "$failed" == false ]]
 }
 
 # ─── Entry point ────────────────────────────────────────────────────
@@ -827,6 +748,10 @@ cmd_acl() {
     local subcmd="${1:-}"
     shift 2>/dev/null || true
 
+    if [[ "${HOMELAB_SCAN_LINKS:-false}" == true && "$subcmd" != inspect ]]; then
+        log_error "--scan-links is for inspection only"
+        return 2
+    fi
     case "$subcmd" in
         inspect)
             _acl_inspect "$@"
