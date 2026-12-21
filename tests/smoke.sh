@@ -24,3 +24,12 @@ for id in "$@"; do
     check_json inspect "$id"
     check_json fix "$id" --dry-run
 done
+echo "Checking human-readable output"
+"$cli" >/dev/null
+"$cli" storage >/dev/null
+"$cli" storage repair --dry-run >/dev/null
+"$cli" recovery status >/dev/null
+"$cli" recovery history >/dev/null
+"$cli" config check >/dev/null
+"$cli" services >/dev/null
+"$cli" doctor >/dev/null

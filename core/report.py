@@ -210,7 +210,7 @@ def show_dashboard(d):
 def display(kind, data):
     if kind == "dashboard":
         show_dashboard(data)
-    elif kind == "storage":
+    elif kind == "storage" and isinstance(data, dict):
         show_storage(data)
     elif kind == "recovery" and isinstance(data, dict):
         print(

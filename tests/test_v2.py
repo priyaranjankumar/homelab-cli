@@ -325,6 +325,20 @@ class CLI(unittest.TestCase):
         with self.assertRaises(ValueError):
             settings.validate(cfg)
 
+    def test_storage_repair_text_preview(self):
+        with (
+            patch("sys.argv", ["homelab", "storage", "repair", "--dry-run"]),
+            patch.object(settings, "load", return_value={}),
+            patch.object(Path, "exists", return_value=True),
+            patch.object(
+                recovery, "execute", return_value=["Would reboot CT 200"]
+            ) as execute,
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(main(), 0)
+            execute.assert_called_once_with({}, False)
+            self.assertEqual(out.getvalue().strip(), "Would reboot CT 200")
+
     def test_json_help(self):
         for cmd in [
             "doctor",
