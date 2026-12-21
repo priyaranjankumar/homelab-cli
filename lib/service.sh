@@ -42,7 +42,7 @@ _get_container_ip() {
 
     # Try to parse IP from pct config (static config)
     local net_line
-    net_line="$(pct config "$vmid" 2>/dev/null | grep -E '^net0:' || true)"
+    net_line="$(inventory_config "$vmid" 2>/dev/null | grep -E '^net0:' || true)"
     if [[ -n "$net_line" ]]; then
         # Extract ip=<addr> value, strip CIDR suffix
         ip="$(echo "$net_line" | grep -oP 'ip=\K[^,/]+' || true)"

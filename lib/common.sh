@@ -5,12 +5,13 @@
 set -euo pipefail
 
 # ─── Version ─────────────────────────────────────────────────────────
-HOMELAB_VERSION="1.0.0"
+HOMELAB_VERSION="2.0.0"
 
 # ─── Resolve paths ───────────────────────────────────────────────────
 # HOMELAB_ROOT is set by the entry point before sourcing this file.
 HOMELAB_LIB="${HOMELAB_ROOT}/lib"
-HOMELAB_CONFIG="${HOMELAB_ROOT}/config/homelab.conf"
+HOMELAB_CONFIG="/etc/homelab/homelab.conf"
+[[ -f "$HOMELAB_CONFIG" ]] || HOMELAB_CONFIG="${HOMELAB_ROOT}/config/homelab.conf"
 
 # ─── Global flags (set by entry point) ───────────────────────────────
 HOMELAB_JSON="${HOMELAB_JSON:-false}"
@@ -310,3 +311,15 @@ map_lookup() {
 
 # ─── Initialize colors on source ────────────────────────────────────
 _setup_colors
+
+# Inventory only. Avoid invoking the Proxmox CLI once or twice per guest.
+inventory_config() {
+    local vmid="$1"
+    [[ "$vmid" =~ ^[1-9][0-9]+$ ]] || return 1
+    local path="/etc/pve/lxc/$vmid.conf"
+    if [[ -r "$path" ]]; then
+        awk '/^\[/{exit} {print}' "$path"
+    else
+        pct config "$vmid"
+    fi
+}

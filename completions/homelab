@@ -1,0 +1,21 @@
+_homelab_complete() {
+    local cur=${COMP_WORDS[COMP_CWORD]} targets="" f
+    case "${COMP_WORDS[1]:-}" in
+        inspect|fix) for f in /etc/pve/lxc/*.conf; do
+          [[ -f "$f" ]] || continue
+          f=${f##*/}; targets+=" ${f%.conf}"
+        done ;;
+        recovery) targets="status run enable disable history" ;;
+        storage) targets="list status repair" ;;
+        config) targets="show check discover edit storage services recovery" ;;
+        container) targets="list setup-console" ;;
+        acl) targets="inspect grant" ;;
+        service) targets="urls" ;;
+        mount) targets="list" ;;
+    esac
+    if (( COMP_CWORD == 1 )); then
+        targets="dashboard doctor inspect fix services storage recovery logs init config update version container mount acl service"
+    fi
+    mapfile -t COMPREPLY < <(compgen -W "$targets --help --dry-run --yes --json --no-color --units --path" -- "$cur")
+}
+complete -F _homelab_complete homelab

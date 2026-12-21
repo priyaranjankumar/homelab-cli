@@ -77,7 +77,7 @@ _mount_list() {
 
             # Hostname
             local hostname=""
-            hostname=$(pct config "$vmid" 2>/dev/null \
+            hostname=$(inventory_config "$vmid" 2>/dev/null \
                 | grep -E '^hostname:' \
                 | head -1 \
                 | awk '{print $2}')
@@ -87,7 +87,7 @@ _mount_list() {
             local mounts_json="["
             local mounts_first="true"
             local config
-            config=$(pct config "$vmid" 2>/dev/null)
+            config=$(inventory_config "$vmid" 2>/dev/null)
 
             while IFS= read -r mp_line; do
                 [[ -z "$mp_line" ]] && continue
@@ -132,7 +132,7 @@ _mount_list() {
 
         # Hostname
         local hostname=""
-        hostname=$(pct config "$vmid" 2>/dev/null \
+        hostname=$(inventory_config "$vmid" 2>/dev/null \
             | grep -E '^hostname:' \
             | head -1 \
             | awk '{print $2}')
@@ -141,7 +141,7 @@ _mount_list() {
         print_section "CT ${vmid} — ${hostname}"
 
         local config
-        config=$(pct config "$vmid" 2>/dev/null)
+        config=$(inventory_config "$vmid" 2>/dev/null)
         local mp_lines
         mp_lines=$(echo "$config" | grep -E '^(mp[0-9]+|rootfs):' || true)
 

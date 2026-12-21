@@ -10,6 +10,26 @@ SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 HOMELAB_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 export HOMELAB_ROOT
 
+# Preserve argument order and allow global flags on either side of a command.
+use_v2=false
+words=()
+for arg in "$@"; do
+    case "$arg" in
+        --json|--dry-run|--yes|-y|--no-color|--scan-links|--directories-only) ;;
+        *) words+=("$arg") ;;
+    esac
+done
+case "${words[0]:-}" in
+    acl|service|mount|container|version|--version|_v1doctor) ;;
+    storage) [[ ${words[1]:-} == status ]] || use_v2=true ;;
+    help) set -- --help; use_v2=true ;;
+    *) use_v2=true ;;
+esac
+if [[ ${use_v2:-false} == true ]]; then
+    export HOMELAB_CALLER="$PWD"
+    cd "$HOMELAB_ROOT"
+    exec /usr/bin/python3 -EsB -m core "$@"
+fi
 # ─── Global flag defaults ───────────────────────────────────────────
 export HOMELAB_JSON="false"
 export HOMELAB_DRY_RUN="false"
@@ -28,7 +48,7 @@ while (( $# > 0 )); do
         --dry-run)   HOMELAB_DRY_RUN="true"; shift ;;
         --no-color)  HOMELAB_NO_COLOR="true"; shift ;;
         -y|--yes)    HOMELAB_YES="true";     shift ;;
-        -h|--help)   ARGS+=("help");          shift ;;
+        -h|--help)   ARGS+=("--help");          shift ;;
         --version)   ARGS+=("version");       shift ;;
         -*)
             echo "Unknown option: $1" >&2
@@ -50,46 +70,6 @@ _setup_colors
 # ─── Load configuration ─────────────────────────────────────────────
 load_config
 
-# ─── Usage ───────────────────────────────────────────────────────────
-usage() {
-    cat <<EOF
-${C_BOLD}${C_WHITE}homelab${C_RESET} — Proxmox VE homelab management CLI  ${C_DIM}v${HOMELAB_VERSION}${C_RESET}
-
-${C_BOLD}USAGE${C_RESET}
-    homelab [options] <command> [subcommand] [args...]
-
-${C_BOLD}OPTIONS${C_RESET}
-    --json        Output in JSON format
-    --dry-run     Preview changes without applying them
-    --no-color    Disable colored output
-    -y, --yes     Bypass confirmation prompts (auto-approve)
-    -h, --help    Show this help message
-    --version     Show version
-
-${C_BOLD}COMMANDS${C_RESET}
-    ${C_CYAN}doctor${C_RESET}       System health check
-    ${C_CYAN}storage${C_RESET}      Storage status and management
-    ${C_CYAN}container${C_RESET}    LXC container listing
-    ${C_CYAN}mount${C_RESET}        Bind mount inspection
-    ${C_CYAN}acl${C_RESET}          Access control list management
-    ${C_CYAN}service${C_RESET}      Service URL listing
-    ${C_CYAN}help${C_RESET}         Show this help message
-    ${C_CYAN}version${C_RESET}      Show version information
-
-${C_BOLD}EXAMPLES${C_RESET}
-    homelab doctor
-    homelab storage status
-    homelab container list
-    homelab mount list
-    homelab acl inspect 103
-    homelab acl grant 103 --dry-run
-    homelab service urls
-    homelab container list --json
-
-${C_DIM}Run 'homelab <command> --help' for command-specific help.${C_RESET}
-EOF
-}
-
 # ─── Version ─────────────────────────────────────────────────────────
 show_version() {
     if [[ "${HOMELAB_JSON}" == "true" ]]; then
@@ -106,8 +86,9 @@ show_version() {
 COMMAND="${1:-}"
 shift 2>/dev/null || true
 
+if [[ " $* " == *" --help "* || " $* " == *" help "* ]]; then set -- --help; fi
 case "${COMMAND}" in
-    doctor)
+    _v1doctor)
         source "${HOMELAB_LIB}/doctor.sh"
         cmd_doctor "$@"
         ;;
@@ -130,10 +111,6 @@ case "${COMMAND}" in
     service)
         source "${HOMELAB_LIB}/service.sh"
         cmd_service "$@"
-        ;;
-    help|"")
-        usage
-        exit 0
         ;;
     version)
         show_version

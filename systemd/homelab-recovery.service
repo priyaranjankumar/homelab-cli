@@ -1,0 +1,8 @@
+# Managed by homelab-cli
+[Unit]
+Description=Verify configured storage and recover stale Proxmox bind mounts
+After=pve-cluster.service local-fs.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/homelab recovery run --yes
+TimeoutStartSec=30min

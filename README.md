@@ -1,291 +1,140 @@
-# homelab 🚀
+# homelab CLI 2.0
 
-A modular, robust, and beautiful Bash CLI for managing a **Proxmox VE (PVE)** homelab.
+Manage storage and LXC services on a Proxmox VE node. The dashboard shows disk health, guest mounts and scheduled recovery. Diagnostics are read-only. The repair commands show a plan and ask before applying it.
 
-It acts as a clean management interface for inspecting host status, storage drives, container resources, bind mounts, and managing ACLs for LXC containers using a safe, user-approved lifecycle.
+## Daily use
 
----
+| Command | Purpose |
+| --- | --- |
+| `homelab` | View the host dashboard |
+| `homelab doctor` | Check host tools, storage, running containers, service ports and directory ACLs |
+| `homelab inspect 200` | Trace an LXC from its host disks to guest mounts and service identities |
+| `homelab inspect 200 --units` | Discover running systemd units and filesystem UIDs |
+| `homelab inspect 200 --path /data/shared` | Check a specific directory without walking the entire disk |
+| `homelab fix 200 --dry-run` | Preview recovery and scoped directory permission repairs |
+| `homelab fix 200 --path /data/shared` | Repair only that directory and its default ACL, after confirmation |
+| `homelab storage` | View all configured mount sources, UUIDs, free space and health |
+| `homelab services` | List containers, configured URLs and TCP reachability |
+| `homelab recovery` | Show timer state, managed disks, interval and cooldown |
+| `homelab logs` | Read recent recovery and manual action logs |
+| `homelab config` | Display v2 settings |
+| `homelab update --dry-run` | Compare the current clean master checkout to its Git origin |
 
-## 📖 Table of Contents
-1. [Philosophy](#-philosophy)
-2. [Project Layout](#-project-layout)
-3. [Installation](#-installation)
-4. [Configuration](#-configuration)
-5. [Subcommands](#-subcommands)
-   - [doctor](#homelab-doctor)
-   - [storage](#homelab-storage)
-   - [container](#homelab-container)
-   - [mount](#homelab-mount)
-   - [acl](#homelab-acl)
-   - [service](#homelab-service)
-6. [Global Flags](#-global-flags)
-7. [Developer Guidelines](#-developer-guidelines)
+Use `--json` for scripts, `--no-color` for plain output and `--help` for options. `--dry-run` takes priority over `--yes`. Without an interactive terminal, use one of those flags for operations that make changes.
 
----
+## Install or upgrade
 
-## 🧠 Philosophy
-
-Every mutating operation follows a strict, predictable lifecycle:
-
-```text
-Inspect ──> Validate ──> Preview ──> Ask (y/n) ──> Apply ──> Verify
-```
-
-1. **Inspect**: Read host, configuration, and container state without making changes.
-2. **Validate**: Check for prerequisites, UID mismatches, or invalid paths.
-3. **Preview**: Show exactly what changes will be applied (e.g., commands to execute).
-4. **Ask**: Prompt the user for explicit confirmation before proceeding.
-5. **Apply**: Execute changes (skipping if `--dry-run` is active).
-6. **Verify**: Perform checks after execution to confirm the desired state was reached.
-
----
-
-## 📂 Project Layout
-
-The repository is self-contained:
-
-```text
-homelab-cli/
-├── bin/
-│   └── homelab              # Main CLI entry point (subcommand dispatcher)
-├── lib/
-│   ├── common.sh            # Logging, table, JSON helpers, confirmation, guards
-│   ├── doctor.sh            # Health check command
-│   ├── storage.sh           # Drive status & future repair functions
-│   ├── mount.sh             # LXC bind mount inspector
-│   ├── container.sh         # pct wrapper for container info
-│   ├── acl.sh               # ACL inspect & grant functions (mutating)
-│   └── service.sh           # Port mapping & live IP resolver
-├── config/
-│   └── homelab.conf         # User configuration (port maps, root paths)
-├── install.sh               # Symlink-based installer script
-└── README.md                # This documentation
-```
-
----
-
-## ⚙️ Installation
-
-To install `homelab`, run the self-contained installation script:
+Run as root on a Proxmox VE node with Python 3.11+, Bash, systemd, LXC tools, Git and the Debian `acl` package. No pip dependencies. Keep the checkout root-owned and outside guest shares, since systemd runs this code as root.
 
 ```bash
-# Clone the repository to a location of your choice (e.g., ~/homelab-cli)
-cd ~/homelab-cli
-
-# Run the installer (requires root/sudo to place a symlink under /usr/local/bin)
-sudo ./install.sh
-```
-
-To uninstall and remove the symlink:
-
-```bash
-sudo ./install.sh --uninstall
-```
-
-### 📦 Pushing to GitHub (Optional)
-
-If you want to push this repository to your own GitHub account using the GitHub CLI (`gh`):
-
-```bash
-# Initialize git and add files
-git init
-git add .
-git commit -m "Initial commit of homelab-cli"
-
-# Create a public repository and push
-gh repo create homelab-cli --public --source=. --remote=origin --push
-```
-
----
-
-## 🔧 Configuration
-
-All settings are managed via [config/homelab.conf](file:///home/priyranjan/myprojects/homelab-cli/config/homelab.conf):
-
-```bash
-# Root path for shared data
-DATA_ROOT="/srv/data"
-
-# Subdirectories expected under DATA_ROOT
-DATA_DIRS="media downloads documents photos backups"
-
-# Service names for URL generation (vmid:name, replace spaces with underscores, or comma-separated for multiple users)
-SERVICE_NAMES="100:Plex 101:Homer 102:gateway,aria2 103:NextExplorer"
-
-# Service port mappings (vmid:port)
-SERVICE_PORTS="100:32400 101:8010 102:8080 103:3000"
-
-# Default UID offset for unprivileged LXC containers (Proxmox default is 100000)
-ACL_UNITS=""
-ACL_USERS=""
-```
-
-### 🔍 How to Find These Settings on Your Proxmox Node
-
-If you are not sure what values to fill in your `homelab.conf`, run these diagnostic commands on your Proxmox server:
-
-1. **Find Container VMIDs & Names**:
-   Run `pct list`. This lists all local containers:
-   ```bash
-   pct list
-   ```
-   *Map the VMIDs to your names in `SERVICE_NAMES` (e.g., `100:Plex 101:Homer`).*
-
-2. **Find Container Service Ports**:
-   If you don't know which port a service is running on inside container `100`, query its open ports:
-   ```bash
-   pct exec 100 -- ss -tlnp
-   ```
-
-3. **Find Mount Points**:
-   To see what host folders are mapped to containers:
-   ```bash
-   homelab mount list
-   ```
-   *Set `DATA_ROOT` to the common parent path (like `/srv/data`) and list the directories in `DATA_DIRS`.*
-
----
-
-## 🛠️ Subcommands
-
-### `homelab doctor`
-Runs a read-only diagnostics checklist of node status, storage health, filesystem types, tool availability, and container statuses.
-
-```bash
+git clone https://github.com/priyaranjankumar/homelab-cli.git /opt/homelab-cli
+cd /opt/homelab-cli
+./install.sh
+homelab config check
 homelab doctor
 ```
 
-Output:
-```text
-Homelab Doctor
-==============
-
-Host
-────
-  Hostname : spaceship
-  PVE      : pve-manager/8.2.2 (running kernel: 6.8.4-2-pve)
-
-Storage
-───────
-  NVMe     : ✓ Detected
-             nvme0n1 disk nvme   476.9G WDC WDS500G2B0C
-  SATA     : ✓ Detected
-             sda     disk sata   3.6T   ST4000VN008-2DR1
-  DATA_ROOT: ✓ /srv/data mounted
-
-Filesystem
-──────────
-  /srv/data: ✓ ext4
-
-ACL Tools
-─────────
-  getfacl  : ✓ Installed
-  setfacl  : ✓ Installed
-
-Containers
-──────────
-  VMID            Status          Name            
-  ──────────────  ──────────────  ────────────────
-  100             running         plex            
-  101             stopped         homer           
-  103             running         nextexplorer    
-
-Warnings
-────────
-  None
-```
-
----
-
-### `homelab storage status`
-Displays block storage information and Proxmox storage pool utilization.
+The installer creates missing settings, preserves the previous CLI checkout and existing settings, switches the CLI symlink, and installs Bash completion when available. Start a new shell to load completion. Recovery is opt-in. To preview a migration before installation, run the following from the new checkout.
 
 ```bash
-homelab storage status
+./bin/homelab init --from-config /absolute/path/to/old/config/homelab.conf --dry-run
 ```
 
----
+Use only trusted root-owned legacy configuration. Legacy shell commands source that file. A fresh installation uses generic defaults. If upgrading from a symlink installation, the installer imports the previous configuration automatically. `init` never overwrites existing settings.
 
-### `homelab container list`
-Displays running and stopped containers including their VMID, Hostname, CPU Cores, RAM, IP Address, and status.
+## Configuration
+
+The host stores private settings under `/etc/homelab`. Keep this directory out of Git. The three v2 files contain JSON. After editing, run `homelab config check`.
+Use `homelab config edit services`, `homelab config edit storage` or `homelab config edit recovery` to validate changes before saving them. The editor comes from VISUAL or EDITOR. Discovery uses matching unit names and lists possible accounts for unmatched bind mounts. Review these with `homelab inspect 200 --units` before adding any write scopes.
+
+| File | Contents |
+| --- | --- |
+| `homelab.conf` | Legacy Bash settings for compatibility commands |
+| `storage.conf` | Host mount paths mapped to UUID, filesystem type and root within the filesystem |
+| `services.conf` | Container names, ports and service account policies |
+| `recovery.conf` | Approved UUIDs, timer interval and per-container cooldown in seconds |
+
+`homelab config discover` lists currently mounted ext4 and XFS block storage under /srv and /mnt. Review and merge additions into storage.conf. A missing drive cannot be discovered until connected. One UUID can have multiple bind paths. The dashboard counts each disk once. Container dependencies are read from local Proxmox configurations at runtime, including mp entries and explicit lxc.mount.entry binds. Snapshot sections are ignored.
+
+### Multiple services and users
+
+Use `homelab inspect 200 --units` to find the service names. For example, a frontend might need one guest directory, while a worker needs two. A second worker might use another Unix account in the same unit.
+
+```json
+{
+  "200": {
+    "name": "files",
+    "scheme": "https",
+    "port": 8443,
+    "accounts": [
+      {"unit": "frontend", "write": ["/incoming"]},
+      {"unit": "processor", "user": "worker", "write": ["/incoming", "/library"]},
+      {"unit": "processor", "user": "indexer", "write": ["/index"]},
+      {"user": "1005"}
+    ]
+  }
+}
+```
+
+- Each rule resolves the running service's filesystem UID or the explicit account inside that LXC. Host UIDs come from its live UID map, including split ranges. No guessed UID or blanket grant for root.
+- A service with multiple observed UIDs in its cgroup needs explicit user selection before v2 proposes a grant. Unit checks require systemd. For other supervisors, supply a guest username or numeric UID. For nested Docker workloads, use the identity as seen by the LXC.
+- Rules without a write list are observational. Each write entry must match a guest bind root. A path-specific repair can target a child within that root, but cannot cross an unapproved nested mount or follow symlinks. No ordinary operation scans the entire tree.
+- Shared UIDs on one filesystem share the same permissions. Distinct service names cannot isolate accounts mapped to the same host UID. Use distinct mappings for isolation.
+- Reports show owner or named ACL entries after applying masks. Group access and process capabilities may also allow access. Default ACLs are subject to creation modes. Existing files moved into a directory keep their ACLs.
+- `fix` targets directory access and inheritance. It skips read-only mounts, unverified sources, ambiguous users and restrictive ACL masks. Review anything marked for manual attention. After a reboot run inspection again before changing ACLs.
+- URL checks use static net0 IPv4 and a configured port. A reachable TCP port alone does not guarantee application health.
+
+### Automatic storage recovery
+
+Review storage.conf first. Set recovery.conf to one or more actual filesystem UUIDs listed by `homelab storage`. The initial list is empty.
+
+```json
+{
+  "uuids": ["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"],
+  "interval": 300,
+  "cooldown": 1800
+}
+```
+
+```bash
+homelab config check
+homelab recovery run --dry-run
+homelab recovery enable
+homelab recovery status
+homelab recovery history
+```
+
+Only enable a single scheduler. If an earlier data1-mount-retry timer is active, validate the preview first and stop the old timer before enabling this one. Re-run enable after changing the interval. `homelab recovery disable` stops scheduling without unmounting storage or deleting settings.
+
+The timer runs `homelab recovery run --yes`. It verifies device identity, starts missing existing systemd mount units for approved disks, checks host binds and compares guest mount tables. It rechecks each affected running LXC before requesting a graceful reboot and verifies mounts and configured systemd services afterwards. The current disk generation and per-container cooldown limit retries. Stopped, locked, pending-change and healthy guests are left alone. Missing drives, read-only host mounts, unknown source units and mismatched host storage require a later retry or operator attention.
+
+Recovery never formats, forcibly unmounts, edits fstab, rewrites container configuration, or changes ACLs. It cannot repair a faulty USB connection. A reboot interrupts services in that LXC. `homelab storage repair` runs the same policy manually. Logs are in the system journal under homelab-recovery.service.
+
+## Compatibility and maintenance
+
+The advanced commands remain available.
 
 ```bash
 homelab container list
-```
-
----
-
-### `homelab mount list`
-Finds and prints bind mounts mapped to LXC containers from the PVE host.
-
-```bash
 homelab mount list
-```
-
----
-
-### `homelab acl`
-
-The container needs a bind mount, for example `pct set <CTID> -mp0 /mnt/storage/downloads,mp=/downloads`. Check for an unused mount number before adding one.
-
-Start the container first. The CLI reads the filesystem UID of the running systemd service and uses the live UID map, including custom ranges. With no configuration it looks for a service named after the container. For other unit names add an entry to `config/homelab.conf`. Use `ACL_USERS` for workers that run under a different account from their supervisor, or for services without systemd. Explicit users take priority.
-
-```bash
-ACL_UNITS="200:filebrowser 201:worker,queue"
-ACL_USERS="202:sync,1001"
-```
-
-An unresolved service stops inspection and grants. Check the mapped host UID before confirming. Containers with overlapping UID maps can share the same host identity.
-
-```bash
-homelab acl inspect 200
-homelab acl grant 200 --directories-only --dry-run
-homelab acl grant 200 --directories-only
-homelab acl inspect 200 --json
-```
-
-Inspection reads configured bind roots and the host mount table. It reports the owner's or named user's masked access and the named default ACL at each mount root. It does not audit every child, supplementary group, or capability. A matching mount root can contain children with different ACLs.
-
-A restart recommendation means the container mount is missing or differs from the host. Check that the correct disk is mounted on the host first. Read-only or stale mounts are skipped. For a missing submount entry the CLI can add a bind to the container configuration after confirmation. Use `homelab acl inspect 200 --scan-links` only for a full recursive symlink report. That can take minutes. Review external targets separately.
-
-Grant asks before changing each proposed mount. The directory option changes directory access and inheritance, preserving existing regular files. Without that option the grant also changes regular file ACLs. Both skip symlinks, nested mounts and lost+found. Recursive work on large trees can take time. Default ACLs apply at creation subject to the creator's requested mode. Moved files keep their existing ACLs.
-
----
-
-### `homelab service urls`
-Generates external web URLs using live IP detection (retrieved directly from the container namespace via API or guest command fallback).
-
-```bash
+homelab storage status
 homelab service urls
+homelab acl inspect 200
+homelab acl inspect 200 --scan-links
+homelab acl grant 200 --directories-only --dry-run
+homelab container setup-console 200 --dry-run
 ```
 
----
+Legacy ACL inspection uses the service map in homelab.conf. Legacy grants also check v2 write scopes when configured. They can recursively change existing files and propose container mount entries. Use `fix` for routine repairs. The optional symlink scan can take several minutes. Console setup changes root autologin and the MOTD.
 
-## 🌐 Global Flags
+`homelab update` requires a clean Git checkout on master and a trusted origin. It displays the proposed fast-forward and preserves host settings. `./uninstall.sh` disables managed recovery and removes installer links and managed units, keeping private settings intact. To roll back, restore the previous CLI symlink and re-enable the previous timer only after disabling the new one.
 
-Every command supports standard flags:
+## Tests
 
-* `--json`: Outputs structured JSON for integration with dashboards or scripting.
-  ```bash
-  homelab --json container list | jq .
-  ```
-* `--dry-run`: Previews modifying commands without making system changes.
-  ```bash
-  sudo homelab acl grant 103 --dry-run
-  ```
-* `--no-color`: Disables tput colors for logging or file output.
-  ```bash
-  homelab --no-color doctor > status.log
-  ```
+```bash
+python3 -m unittest discover -s tests
+bash tests/acl.sh
+bash tests/smoke.sh 200
+```
 
----
-
-## 💻 Developer Guidelines
-
-When contributing modules, follow these rules:
-
-1. **Isolation**: Subcommands must reside in `lib/<name>.sh` and define `cmd_<name>()`. No direct executions in modules.
-2. **Helper Usage**: Always use logging (`log_info`, `log_ok`, `log_warn`, `log_error`) and UI layouts (`print_header`, `print_section`, `print_table_header`, `print_table_row`) from `lib/common.sh`.
-3. **Piping & Encodings**: Avoid using `tr` for UTF-8 or multi-byte characters; use `_repeat_char`.
-4. **Stderr Safety**: Keep warnings, info messages, and interactive logs redirected to stderr or omitted entirely when `--json` is active, keeping stdout pure JSON.
-5. **Robust Fallbacks**: Never assume `pct`, `getfacl`, or configuration keys are present. Gracefully warn and degrade output.
+The Python suite simulates storage failures and user mappings. The Bash ACL tests use disposable directories on a filesystem supporting numeric ACLs. The smoke suite uses read-only commands and previews on an initialized Proxmox host. Replace 200 with a running CT ID.

@@ -565,6 +565,12 @@ _acl_grant() {
             continue
         fi
 
+        if [[ "$recommendation" == *"Grant RWX"* && -f /etc/homelab/services.conf ]]; then
+            if ! (cd "$HOMELAB_ROOT" && /usr/bin/python3 -EsB -m core.scope "$vmid" "$container_path" "$mapped_uid"); then
+                echo "Skipped $container_path for UID $mapped_uid. Verify the v2 write scope and mount with homelab inspect $vmid." >&2
+                continue
+            fi
+        fi
         changes_needed=true
 
         local needs_mount_entry=false

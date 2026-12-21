@@ -1,0 +1,9 @@
+# Managed by homelab-cli
+[Unit]
+Description=Periodic storage and LXC verification
+[Timer]
+OnBootSec=@INTERVAL@s
+OnUnitInactiveSec=@INTERVAL@s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

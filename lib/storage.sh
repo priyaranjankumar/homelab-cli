@@ -12,7 +12,7 @@ ${C_BOLD}USAGE${C_RESET}
 
 ${C_BOLD}SUBCOMMANDS${C_RESET}
     ${C_CYAN}status${C_RESET}    Show storage status (default)
-    ${C_CYAN}repair${C_RESET}    Repair storage issues (coming soon)
+    ${C_CYAN}repair${C_RESET}    Recover approved disks and stale LXCs
 
 ${C_BOLD}OPTIONS${C_RESET}
     --json      Output in JSON format
@@ -320,25 +320,9 @@ _storage_status() {
 
 # ─── Subcommand: repair ─────────────────────────────────────────────
 _storage_repair() {
-    if [[ "${HOMELAB_JSON}" == "true" ]]; then
-        json_start
-        json_add_string "status" "not_implemented"
-        json_add_string "message" "Storage repair is planned for a future version."
-        json_end
-        return
-    fi
-
-    print_header "Storage Repair"
-    log_info "Coming soon — storage repair is planned for a future version."
-    echo ""
-    echo "  ${C_DIM}This will include:${C_RESET}"
-    echo "    • Filesystem consistency checks"
-    echo "    • Data directory recreation"
-    echo "    • Permission repairs"
-    echo ""
+    "${HOMELAB_ROOT}/bin/homelab" storage repair "$@"
 }
 
-# ─── Entry point ─────────────────────────────────────────────────────
 cmd_storage() {
     local subcmd="${1:-status}"
     shift 2>/dev/null || true

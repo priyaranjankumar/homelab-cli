@@ -1,110 +1,45 @@
 #!/usr/bin/env bash
-# install.sh — Install or uninstall the homelab CLI tool
-# Usage: sudo ./install.sh [--uninstall]
 set -euo pipefail
-
-# ─── Colors (self-contained, no dependency on common.sh) ─────────────
-if [[ -t 1 ]] && command -v tput &>/dev/null && [[ $(tput colors 2>/dev/null || echo 0) -ge 8 ]]; then
-    C_RESET="\033[0m"
-    C_BOLD="\033[1m"
-    C_RED="\033[31m"
-    C_GREEN="\033[32m"
-    C_YELLOW="\033[33m"
-    C_CYAN="\033[36m"
-else
-    C_RESET="" C_BOLD="" C_RED="" C_GREEN="" C_YELLOW="" C_CYAN=""
-fi
-
-info()  { echo -e "${C_CYAN}${C_BOLD}[INFO]${C_RESET}  $*"; }
-ok()    { echo -e "${C_GREEN}${C_BOLD}[ OK ]${C_RESET}  $*"; }
-warn()  { echo -e "${C_YELLOW}${C_BOLD}[WARN]${C_RESET}  $*"; }
-error() { echo -e "${C_RED}${C_BOLD}[ERR ]${C_RESET}  $*" >&2; }
-
-# ─── Resolve project root (directory containing this script) ─────────
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-HOMELAB_BIN="${SCRIPT_DIR}/bin/homelab"
-SYMLINK_PATH="/usr/local/bin/homelab"
-
-# ─── Check bash version ≥ 4 ─────────────────────────────────────────
-if (( BASH_VERSINFO[0] < 4 )); then
-    error "Bash 4.0 or later is required (found: ${BASH_VERSION})."
-    error "Please upgrade bash and try again."
-    exit 1
-fi
-
-# ─── Root / sudo check ──────────────────────────────────────────────
-need_root() {
-    if [[ $EUID -ne 0 ]]; then
-        error "This script must be run as root (or with sudo)."
-        error "Usage: sudo $0 $*"
-        exit 1
-    fi
-}
-
-# ─── Uninstall ───────────────────────────────────────────────────────
-do_uninstall() {
-    need_root "--uninstall"
-
-    info "Uninstalling homelab CLI …"
-
-    if [[ -L "$SYMLINK_PATH" ]]; then
-        rm -f "$SYMLINK_PATH"
-        ok "Removed symlink ${SYMLINK_PATH}"
-    elif [[ -e "$SYMLINK_PATH" ]]; then
-        warn "${SYMLINK_PATH} exists but is not a symlink — skipping removal."
-        warn "Remove it manually if needed."
-    else
-        warn "${SYMLINK_PATH} does not exist — nothing to remove."
-    fi
-
-    ok "Uninstall complete."
-}
-
-# ─── Install ─────────────────────────────────────────────────────────
-do_install() {
-    need_root
-
-    info "Installing homelab CLI …"
-
-    # Verify the main entry point exists
-    if [[ ! -f "$HOMELAB_BIN" ]]; then
-        error "Entry point not found: ${HOMELAB_BIN}"
-        error "Make sure you are running install.sh from the project root."
-        exit 1
-    fi
-
-    # Make bin/homelab executable
-    chmod +x "$HOMELAB_BIN"
-    ok "Made ${HOMELAB_BIN} executable."
-
-    # Create symlink
-    ln -sf "$HOMELAB_BIN" "$SYMLINK_PATH"
-    ok "Created symlink: ${SYMLINK_PATH} → ${HOMELAB_BIN}"
-
-    echo ""
-    echo -e "${C_GREEN}${C_BOLD}✔ homelab CLI installed successfully!${C_RESET}"
-    echo -e "  Run ${C_CYAN}homelab --help${C_RESET} to get started."
-    echo ""
-}
-
-# ─── Main ────────────────────────────────────────────────────────────
+root=$(cd "$(dirname "$0")" && pwd)
+link=/usr/local/bin/homelab
+completion=/etc/bash_completion.d/homelab
 case "${1:-}" in
-    --uninstall|-u)
-        do_uninstall
-        ;;
-    --help|-h)
-        echo "Usage: sudo $0 [--uninstall]"
-        echo ""
-        echo "  (no args)      Install homelab CLI to ${SYMLINK_PATH}"
-        echo "  --uninstall    Remove the symlink from ${SYMLINK_PATH}"
-        echo "  --help         Show this help"
-        ;;
-    "")
-        do_install
-        ;;
-    *)
-        error "Unknown option: $1"
-        echo "Usage: sudo $0 [--uninstall]"
-        exit 1
-        ;;
+    --help|-h) echo "Usage: sudo ./install.sh [--uninstall]"; exit ;;
+    --uninstall|-u|"") ;;
+    *) echo "Unknown option" >&2; exit 2 ;;
 esac
+(( EUID == 0 )) || { echo "Run as root" >&2; exit 1; }
+if [[ -n "${1:-}" ]]; then
+    [[ -L "$link" && $(readlink -f "$link") == "$root/bin/homelab" ]] || { echo "Not this installation" >&2; exit 1; }
+    if [[ -f /etc/systemd/system/homelab-recovery.timer ]]; then
+        "$link" recovery disable --yes
+        for unit in homelab-recovery.timer homelab-recovery.service; do
+            path=/etc/systemd/system/$unit
+            if grep -q '^# Managed by homelab-cli' "$path"; then unlink "$path"; fi
+        done
+        systemctl daemon-reload
+    fi
+    if [[ -L "$completion" && $(readlink -f "$completion") == "$root/completions/homelab" ]]; then unlink "$completion"; fi
+    unlink "$link"
+    echo "Configuration retained at /etc/homelab"
+    exit
+fi
+/usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3,11))' || { echo "Python 3.11+ required" >&2; exit 1; }
+for bin in pct lxc-info systemctl getfacl setfacl; do command -v "$bin" >/dev/null; done
+if [[ -e "$link" && ! -L "$link" ]]; then echo "Refusing to overwrite $link" >&2; exit 1; fi
+if [[ ! -f /etc/homelab/storage.conf ]]; then
+    args=()
+    if [[ -L "$link" ]]; then
+        prev=$(dirname "$(dirname "$(readlink -f "$link")")")/config/homelab.conf
+        if [[ -f "$prev" ]]; then args=(--from-config "$prev"); fi
+    fi
+    "$root/bin/homelab" init "${args[@]}" --yes >/dev/null
+fi
+"$root/bin/homelab" config check
+if [[ -d /etc/bash_completion.d && ( ! -e "$completion" || -L "$completion" ) ]]; then
+    ln -sfn "$root/completions/homelab" "$completion"
+fi
+ln -s "$root/bin/homelab" "$link.new.$$"
+mv -T "$link.new.$$" "$link"
+"$link" version
+echo "Installed. Review homelab config before enabling recovery."

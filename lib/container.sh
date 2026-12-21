@@ -109,7 +109,7 @@ _container_list() {
 
         # Fetch config for this container
         local config
-        config="$(pct config "$vmid" 2>/dev/null)" || config=""
+        config="$(inventory_config "$vmid" 2>/dev/null)" || config=""
 
         # Extract memory (MB)
         local memory_mb
@@ -189,7 +189,7 @@ _container_list() {
 
 # ─── Setup Console ──────────────────────────────────────────────────
 _container_setup_console() {
-    local vmid="$1"
+    local vmid="${1:-}"
     if [[ -z "$vmid" ]]; then
         log_error "Missing container ID."
         echo ""
@@ -214,6 +214,11 @@ _container_setup_console() {
         exit 1
     fi
 
+    if [[ "$HOMELAB_DRY_RUN" == true ]]; then
+        log_info "Would configure console root autologin and MOTD in CT $vmid"
+        return 0
+    fi
+    confirm "Enable root console autologin and replace the MOTD in CT $vmid?" || return 1
     log_info "Configuring root console autologin and MOTD for container $vmid..."
 
     # Configure inside the container
