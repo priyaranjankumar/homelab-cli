@@ -1,4 +1,4 @@
-# homelab CLI 2.0
+# homelab CLI 2.1
 
 Manage storage and LXC services on a Proxmox VE node. The dashboard shows disk health, guest mounts and scheduled recovery. Diagnostics are read-only. The repair commands show a plan and ask before applying it.
 
@@ -16,6 +16,15 @@ Manage storage and LXC services on a Proxmox VE node. The dashboard shows disk h
 | `homelab storage` | View all configured mount sources, UUIDs, free space and health |
 | `homelab services` | List containers, configured URLs and TCP reachability |
 | `homelab recovery` | Show timer state, managed disks, interval and cooldown |
+| `homelab backup audit` | Check PVE scheduling, LXC archive age, excluded bind mounts and shared disks |
+| `homelab disk health` | Show SMART, temperature, wear and device warnings |
+| `homelab disk usage` | Check free space, growth and estimated days remaining |
+| `homelab disk dependencies DATA1` | List containers using a volume |
+| `homelab disk history DATA1 --days 7` | Review retained kernel disk and USB events |
+| `homelab incidents` | List recent problems and recoveries |
+| `homelab incidents show INC-0001` | Inspect an incident timeline |
+| `homelab maintenance status` | Check for a scoped recovery pause |
+| `homelab notify status` | Check alert settings without displaying secrets |
 | `homelab logs` | Read recent recovery and manual action logs |
 | `homelab config` | Display v2 settings |
 | `homelab update --dry-run` | Compare the current clean master checkout to its Git origin |
@@ -109,6 +118,46 @@ Only enable a single scheduler. If an earlier data1-mount-retry timer is active,
 The timer runs `homelab recovery run --yes`. It verifies device identity, starts missing existing systemd mount units for approved disks, checks host binds and compares guest mount tables. It rechecks each affected running LXC before requesting a graceful reboot and verifies mounts and configured systemd services afterwards. The current disk generation and per-container cooldown limit retries. Stopped, locked, pending-change and healthy guests are left alone. Missing drives, read-only host mounts, unknown source units and mismatched host storage require a later retry or operator attention.
 
 Recovery never formats, forcibly unmounts, edits fstab, rewrites container configuration, or changes ACLs. It cannot repair a faulty USB connection. A reboot interrupts services in that LXC. `homelab storage repair` runs the same policy manually. Logs are in the system journal under homelab-recovery.service.
+
+## Backup audit
+
+Run `homelab backup audit --max-age 7` for the local node. Add `--json` for job details, timestamps, available bytes, individual host and guest paths, same-disk matches and inventory errors. This reads PVE metadata with `pvesh`. It does not read backup payloads, create archives, change schedules or start services.
+
+- The default age threshold is seven days. A recent archive only establishes that a matching LXC archive was listed. Restore tests and independent copies remain unverified. Job counts show matching enabled jobs and do not prove successful runs. Pool membership is left unverified.
+- Bind-mounted files need separate protection even when a container has an archive. The audit compares the backing devices of configured bind sources and path-based backup stores using the local block tree. Remote, layered and unmapped storage may lack device evidence. An empty match list cannot prove physical separation.
+- Unavailable stores or API failures appear in the report. A completed inventory with warnings returns success. Scripts should inspect `errors`, `warnings` and each container's `archive` value.
+
+## Disk checks, incidents and alerts
+
+Specify a unique current disk label, configured host mount or filesystem UUID. If the disk is missing, use its UUID or configured mount. Kernel history matches current kernel device names and USB ports against up to 500 retained matching journal entries. Those names can be reused. SMART checks use optional `smartmontools` with a standby guard. A sleeping or unsupported device may report unknown health. Historical error counts can coexist with passing SMART.
+
+An applied recovery run updates `/var/lib/homelab/history.sqlite3`. The existing timer handles collection without an additional daemon. Dry runs leave history alone. Closed incidents and hourly capacity samples are retained for 90 days. Capacity forecasts use up to 30 days and require at least three samples spanning a day with positive growth. They are estimates. An observed kernel event records a point in time. A resolved incident records a later successful check.
+
+Notifications default to off. Use `homelab notify setup` in a root terminal to choose one HTTPS ntfy topic, generic JSON webhook, Discord webhook, Telegram bot or local sendmail recipient. Setup stores secrets in private `/etc/homelab/notify.conf`. Keep this file outside Git. Only configure a destination trusted to receive host paths and container IDs. Use `homelab notify test --dry-run` to preview, `homelab notify test` to send after confirmation and `homelab notify disable` to stop delivery while preserving settings.
+
+The collector batches changes, suppresses repeated identical states and reports recoveries. Choose a minimum severity and optional local quiet hours such as `22-07`. Critical events bypass quiet hours. Suppressed or failed messages are not queued. Check `homelab logs` for delivery failures.
+
+## Planned maintenance
+
+A pause skips recovery and scoped repairs for the target. A container pause leaves other containers and host remounts alone. A volume pause covers that filesystem and dependent containers. One pause may be active at a time. A timed pause expires automatically. Without a duration it lasts until explicitly ended.
+
+```bash
+homelab maintenance start 200 --duration 30m
+homelab maintenance status
+homelab maintenance end 200
+```
+
+To prepare a dedicated recovery-managed volume for removal, preview the separate **disruptive** operation below. It requires `fuser` from `psmisc`. Review all affected LXCs, mounts, host applications and other partitions before proceeding.
+
+```bash
+homelab maintenance start DATA1 --detach --dry-run
+homelab maintenance start DATA1 --detach
+# Reconnect the same disk before ending maintenance.
+homelab maintenance end DATA1 --dry-run
+homelab maintenance end DATA1
+```
+
+Detach requests graceful shutdown of dependent running containers, checks for open files, syncs and unmounts configured binds before the volume root. It never force-stops a guest or forces an unmount. Detach has no automatic expiry. A failure can leave a partial operation and an active hold. Review status and correct the issue before running `maintenance end`. End validates storage and resumes only the containers recorded as stopped during this operation. This feature coordinates the homelab recovery timer. It does not prevent separate Proxmox boot policies or other administrators from starting services.
 
 ## Compatibility and maintenance
 

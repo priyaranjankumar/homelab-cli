@@ -6,7 +6,7 @@ import os
 import time
 from pathlib import Path
 
-from . import host
+from . import host, maintenance
 
 STATE = Path("/run/homelab-recovery")
 TIMER = "homelab-recovery.timer"
@@ -187,36 +187,38 @@ def recover_one(ct, settings, vols, apply, events):
     for _ in range(20):
         if recheck()[0].startswith("healthy") and host.runtime(ct)[1] != token[0]:
             events.append(f"Verified CT {ct} mounts")
-            units = {
-                a["unit"]
-                for a in settings["services"].get(ct, {}).get("accounts", [])
-                if a.get("unit")
-            }
-            if units:
-                for _ in range(12):
-                    try:
-                        states = host.run(
-                            "pct",
-                            "exec",
-                            ct,
-                            "--",
-                            "systemctl",
-                            "is-active",
-                            *sorted(units),
-                            check=False,
-                        ).splitlines()
-                        if len(states) == len(units) and all(
-                            x == "active" for x in states
-                        ):
-                            events.append(f"Verified CT {ct} active services")
-                            return
-                    except host.ERRORS:
-                        pass
-                    time.sleep(3)
-                events.append(f"Failed CT {ct} service check after reboot")
+            verify_services(ct, settings, events)
             return
         time.sleep(2)
     raise RuntimeError(f"CT {ct} verification failed")
+
+
+def verify_services(ct, settings, events):
+    units = {
+        a["unit"]
+        for a in settings["services"].get(ct, {}).get("accounts", [])
+        if a.get("unit")
+    }
+    if units:
+        for _ in range(12):
+            try:
+                states = host.run(
+                    "pct",
+                    "exec",
+                    ct,
+                    "--",
+                    "systemctl",
+                    "is-active",
+                    *sorted(units),
+                    check=False,
+                ).splitlines()
+                if len(states) == len(units) and all(x == "active" for x in states):
+                    events.append(f"Verified CT {ct} active services")
+                    return
+            except host.ERRORS:
+                pass
+            time.sleep(3)
+        events.append(f"Failed CT {ct} service check after reboot")
 
 
 def execute(settings, apply=False, ct=None):
@@ -226,9 +228,19 @@ def execute(settings, apply=False, ct=None):
         if ct:
             deps = host.dependencies(host.config(ct), settings["storage"])
             relevant = {row["uuid"] for row in deps.values()}
+        hold = maintenance.active()
+        if hold:
+            events.append(f"Maintenance active for {hold['target']}")
+            if hold["uuid"]:
+                relevant = (
+                    set(settings["recovery"]["uuids"]) if relevant is None else relevant
+                ) - {hold["uuid"]}
         vols = remount(settings, apply, events, relevant)
         for num in [ct] if ct else host.ids():
             try:
+                if maintenance.affected(num, settings, hold):
+                    events.append(f"CT {num} deferred (maintenance)")
+                    continue
                 recover_one(num, settings, vols, apply, events)
             except host.ERRORS as ex:
                 events.append(f"Failed CT {num} {ex}")

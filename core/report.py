@@ -6,7 +6,7 @@ import re
 import socket
 from concurrent.futures import ThreadPoolExecutor
 
-from . import access, host, recovery, settings
+from . import access, host, maintenance, recovery, settings
 
 
 def service(ct, cfg, spec, state):
@@ -97,6 +97,7 @@ def dashboard(s):
         "storage": volumes,
         "containers": rows,
         "recovery": recovery.status(),
+        "maintenance": maintenance.active().get("target"),
     }
 
 
@@ -201,6 +202,8 @@ def show_dashboard(d):
             ]
         )
     table(["CT", "NAME", "STATE", "MOUNTS", "DETAIL"], rows)
+    if d.get("maintenance"):
+        print("Recovery paused for", d["maintenance"])
     rec = d["recovery"]
     print(
         f"\nRecovery  {rec.get('ActiveState', 'unknown')}   Last check  {rec.get('LastTriggerUSec', '-')}   Result  {rec.get('last_result', '-')}"

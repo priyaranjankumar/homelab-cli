@@ -2,10 +2,12 @@
 
 import sys
 
-from . import report, settings
+from . import maintenance, report, settings
 
 
 def allowed(ct, dst, uid):
+    if maintenance.affected(ct, settings.load()):
+        return False
     view = report.inspect(ct, settings.load(), False)
     if view["lock"] or view["pending"] or not view["pid"]:
         return False

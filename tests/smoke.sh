@@ -20,6 +20,12 @@ check_json service urls
 check_json recovery status
 check_json recovery run --dry-run
 check_json logs
+check_json disk health
+check_json disk usage
+check_json incidents
+check_json maintenance status
+check_json notify status
+check_json backup audit
 for id in "$@"; do
     check_json inspect "$id"
     check_json fix "$id" --dry-run

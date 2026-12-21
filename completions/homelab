@@ -5,6 +5,11 @@ _homelab_complete() {
           [[ -f "$f" ]] || continue
           f=${f##*/}; targets+=" ${f%.conf}"
         done ;;
+        disk) targets="health usage history dependencies --days" ;;
+        backup) targets="audit --max-age" ;;
+        incidents) targets="list show --limit" ;;
+        maintenance) targets="start end status --duration --detach" ;;
+        notify) targets="status setup test disable" ;;
         recovery) targets="status run enable disable history" ;;
         storage) targets="list status repair" ;;
         config) targets="show check discover edit storage services recovery" ;;
@@ -14,7 +19,7 @@ _homelab_complete() {
         mount) targets="list" ;;
     esac
     if (( COMP_CWORD == 1 )); then
-        targets="dashboard doctor inspect fix services storage recovery logs init config update version container mount acl service"
+        targets="dashboard doctor backup disk incidents maintenance notify inspect fix services storage recovery logs init config update version container mount acl service"
     fi
     mapfile -t COMPREPLY < <(compgen -W "$targets --help --dry-run --yes --json --no-color --units --path" -- "$cur")
 }

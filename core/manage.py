@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from . import access, host, recovery, report, settings
+from . import access, host, maintenance, recovery, report, settings
 
 SYSTEM = Path("/etc/systemd/system")
 LINK = Path("/usr/local/bin/homelab")
@@ -60,6 +60,8 @@ def toggle(s, enable, apply):
 
 
 def fix(ct, s, apply, path=None):
+    if maintenance.affected(ct, s):
+        raise ValueError("Target in maintenance")
     view = report.inspect(ct, s, False, path)
     if view["lock"] or view["pending"] or not view["pid"]:
         raise ValueError("Container stopped, locked or pending changes")
@@ -70,6 +72,8 @@ def fix(ct, s, apply, path=None):
         if any(line.startswith(("Failed", "Deferred", "Reboot")) for line in events):
             return events + ["Inspect again before any ACL grant"]
         with recovery.lock():
+            if maintenance.affected(ct, s):
+                raise ValueError("Target in maintenance")
             now = report.inspect(ct, s, False, path)
             if (
                 now["lock"]

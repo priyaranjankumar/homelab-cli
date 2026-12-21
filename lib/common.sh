@@ -5,7 +5,7 @@
 set -euo pipefail
 
 # ─── Version ─────────────────────────────────────────────────────────
-HOMELAB_VERSION="2.0.0"
+HOMELAB_VERSION="2.1.0"
 
 # ─── Resolve paths ───────────────────────────────────────────────────
 # HOMELAB_ROOT is set by the entry point before sourcing this file.

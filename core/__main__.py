@@ -3,11 +3,12 @@
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import syslog
 from pathlib import Path
 
-from . import access, host, manage, recovery, report, settings
+from . import access, host, incidents, manage, operations, recovery, report, settings
 
 
 class Parser(argparse.ArgumentParser):
@@ -65,6 +66,7 @@ def parse():
             sub.add_argument(
                 "section", nargs="?", choices=["storage", "services", "recovery"]
             )
+    operations.extend(commands)
     args = p.parse_args()
     if args.command == "config" and (args.action == "edit") != bool(args.section):
         p.error("Use homelab config edit {storage,services,recovery}")
@@ -79,6 +81,8 @@ def main():
     def emit(data):
         if a.json:
             print(json.dumps(data, indent=2))
+        elif kind in operations.COMMANDS:
+            operations.display(a, data)
         else:
             report.display(kind, data)
 
@@ -139,7 +143,7 @@ def main():
         return 0
     elif kind == "update":
         data = change(manage.update)
-    elif kind == "logs" or action == "history":
+    elif kind == "logs" or (kind == "recovery" and action == "history"):
         data = manage.history()
     elif kind == "config" and action == "discover":
         data = host.discover()
@@ -149,14 +153,27 @@ def main():
         if not (settings.BASE / "storage.conf").exists():
             raise ValueError("Run homelab init first")
         s = settings.load()
-        if kind == "config":
+        if kind in operations.COMMANDS:
+            data = operations.run(a, s, change)
+        elif kind == "config":
             data = ["Configuration valid"] if action == "check" else s
         elif kind == "recovery" and action == "status":
             data = {**recovery.status(), **s["recovery"]}
         elif kind == "recovery" and action == "enable":
             data = change(lambda apply: manage.toggle(s, True, apply))
         elif action in ("run", "repair"):
-            data = change(lambda apply: recovery.execute(s, apply))
+
+            def run_recovery(apply):
+                events = recovery.execute(s, apply)
+                if apply:
+                    try:
+                        events.extend(incidents.collect(s, events))
+                    except Exception as err:  # noqa: BLE001 - isolate optional monitoring
+                        # Alerting/history failures must not block mount recovery.
+                        events.append(f"Monitoring unavailable ({type(err).__name__})")
+                return events
+
+            data = change(run_recovery)
         elif kind == "fix":
             data = change(lambda apply: manage.fix(a.ctid, s, apply, a.path))
         elif kind == "inspect":
@@ -182,6 +199,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except (
         *host.ERRORS,
+        sqlite3.Error,
         KeyError,
         IndexError,
         TypeError,
