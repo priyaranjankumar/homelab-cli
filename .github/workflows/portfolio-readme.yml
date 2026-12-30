@@ -1,0 +1,16 @@
+name: Publish portfolio README
+on:
+  push:
+    branches: [master]
+    paths: [README.md]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  publish:
+    if: github.repository == 'priyaranjankumar/homelab-cli'
+    uses: priyaranjankumar/priyaranjankumar.github.io/.github/workflows/render-readme.yml@master
